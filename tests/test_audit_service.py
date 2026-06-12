@@ -260,3 +260,46 @@ class TestAuditService:
         assert first_task == second_task
         
         await audit_service.stop()
+
+    @pytest.mark.asyncio
+    async def test_requeue_and_dropped_metrics_and_dlq(self, audit_service):
+        """Test requeue, dropped, and DLQ handling on queue overflow."""
+        import os
+        import tempfile
+        
+        # Override the DLQ directory for test isolation
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.dict(os.environ, {"AUDIT_DLQ_DIR": tmpdir}):
+                await audit_service.start()
+                
+                # Fill queue and then trigger requeue drops
+                with patch('app.services.audit_service.AsyncSessionLocal') as mock_session:
+                    mock_session.return_value.__aenter__.return_value = MagicMock()
+                    mock_session.return_value.__aenter__.return_value.commit = AsyncMock(
+                        side_effect=Exception("Database error")
+                    )
+                    
+                    # Fill the queue completely
+                    for i in range(10):
+                        await audit_service.enqueue(
+                            trade_id=i,
+                            event_type="TRADE_EXECUTED",
+                            event_data={"ticker": "AAPL"}
+                        )
+                    
+                    # Trigger manual flush to run _flush_batch and cause failure requeue
+                    await audit_service._flush_batch()
+                    
+                    # Since the queue is full (size 10) and it tries to requeue items (batch size 3),
+                    # they should be dropped and logged to DLQ.
+                    metrics = audit_service.metrics
+                    assert metrics["total_dropped"] > 0
+                    
+                    # Check if DLQ file was created and contains records
+                    dlq_path = os.path.join(tmpdir, "audit_dlq.jsonl")
+                    assert os.path.exists(dlq_path)
+                    with open(dlq_path, "r") as f:
+                        lines = f.readlines()
+                        assert len(lines) > 0
+                
+                await audit_service.stop()

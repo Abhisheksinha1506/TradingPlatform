@@ -144,3 +144,10 @@ class TestCircuitBreaker:
         # Wait for recovery timeout
         await asyncio.sleep(0.3)
         assert await cb.is_open() is False
+
+    @pytest.mark.asyncio
+    async def test_failure_count_property(self, circuit_breaker):
+        """Test public failure_count property returns the internal failure count."""
+        assert circuit_breaker.failure_count == 0
+        await circuit_breaker.record_failure()
+        assert circuit_breaker.failure_count == 1

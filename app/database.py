@@ -17,6 +17,7 @@ import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
+from prometheus_client import Counter
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
@@ -29,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 DATABASE_URL: str = os.getenv(
     "DATABASE_URL",
-    "postgresql+asyncpg://traderadmin:tradepass2024@postgres:5432/tradingdb",
+    "postgresql+asyncpg://user:password@postgres:5432/tradingdb",
 )
 
 # ---------------------------------------------------------------------------
@@ -155,6 +156,10 @@ class CircuitBreaker:
     def state(self) -> str:
         return self._state
 
+    @property
+    def failure_count(self) -> int:
+        return self._failure_count
+
 
 circuit_breaker = CircuitBreaker(
     failure_threshold=int(os.getenv("CB_FAILURE_THRESHOLD", "5")),
@@ -207,20 +212,75 @@ async def check_database_health() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Pool observability hooks (wire Prometheus counters here when ready)
+# Pool observability hooks
 # ---------------------------------------------------------------------------
+
+
+DB_POOL_CONNECTS = Counter("db_pool_connects_total", "Total database pool connections created")
+DB_POOL_CHECKOUTS = Counter("db_pool_checkouts_total", "Total database pool checkouts")
+DB_POOL_CHECKINS = Counter("db_pool_checkins_total", "Total database pool checkins")
 
 
 @event.listens_for(engine.sync_engine, "connect")
 def _on_connect(dbapi_connection, connection_record) -> None:  # noqa: ANN001
     logger.debug("db_pool_connect")
+    DB_POOL_CONNECTS.inc()
 
 
 @event.listens_for(engine.sync_engine, "checkout")
 def _on_checkout(dbapi_connection, connection_record, connection_proxy) -> None:  # noqa: ANN001
     logger.debug("db_pool_checkout")
+    DB_POOL_CHECKOUTS.inc()
 
 
 @event.listens_for(engine.sync_engine, "checkin")
 def _on_checkin(dbapi_connection, connection_record) -> None:  # noqa: ANN001
     logger.debug("db_pool_checkin")
+    DB_POOL_CHECKINS.inc()
+
+
+async def ensure_future_partitions() -> None:
+    """
+    Ensure monthly partitions for audit_logs and market_data exist for the
+    current month and the next 3 months to prevent insert failures.
+    """
+    now = datetime.now(timezone.utc)
+    for i in range(4):
+        target_date = now + timedelta(days=30 * i)
+        year = target_date.year
+        month = target_date.month
+        
+        part_name_audit = f"audit_logs_{year}_{month:02d}"
+        part_name_market = f"market_data_{year}_{month:02d}"
+        
+        start_val = f"{year}-{month:02d}-01"
+        if month == 12:
+            end_val = f"{year+1}-01-01"
+        else:
+            end_val = f"{year}-{month+1:02d}-01"
+            
+        async with AsyncSessionLocal() as session:
+            try:
+                # For audit_logs
+                await session.execute(text(f"""
+                    CREATE TABLE IF NOT EXISTS {part_name_audit} PARTITION OF audit_logs
+                    FOR VALUES FROM ('{start_val}') TO ('{end_val}')
+                """))
+                
+                # For market_data
+                await session.execute(text(f"""
+                    CREATE TABLE IF NOT EXISTS {part_name_market} PARTITION OF market_data
+                    FOR VALUES FROM ('{start_val}') TO ('{end_val}')
+                """))
+                
+                await session.commit()
+                logger.info(
+                    "ensured_partitions",
+                    extra={"year": year, "month": month, "audit_part": part_name_audit, "market_part": part_name_market}
+                )
+            except Exception:
+                await session.rollback()
+                logger.exception(
+                    "failed_ensuring_partitions",
+                    extra={"year": year, "month": month}
+                )

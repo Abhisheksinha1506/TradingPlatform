@@ -73,6 +73,18 @@ class AuditService:
         self._enqueued: int = 0
         self._flushed: int = 0
         self._flush_errors: int = 0
+        self._requeued: int = 0
+        self._dropped: int = 0
+
+        # DLQ configuration
+        # Dead-letter queue settings for handling failed audit writes
+        # - DLQ directory: where failed audit events are stored as JSONL files
+        # - Max size: triggers file rotation when exceeded (prevents disk space issues)
+        # - Retention: automatically removes old DLQ files on startup
+        import os
+        self._dlq_dir = os.getenv("AUDIT_DLQ_DIR", "./logs")
+        self._dlq_max_size_mb = int(os.getenv("AUDIT_DLQ_MAX_SIZE_MB", "100"))
+        self._dlq_retention_days = int(os.getenv("AUDIT_DLQ_RETENTION_DAYS", "30"))
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -83,6 +95,10 @@ class AuditService:
         if self._running:
             return
         self._running = True
+        
+        # Clean up old DLQ files on startup
+        self._cleanup_old_dlq_files()
+        
         self._flush_task = asyncio.create_task(
             self._flush_loop(), name="audit_flush_loop"
         )
@@ -141,14 +157,16 @@ class AuditService:
             event_data=event_data or {},
             log_timestamp=datetime.now(tz=timezone.utc),
         )
+        self._enqueued += 1
         try:
             self._queue.put_nowait(log)
-            self._enqueued += 1
         except asyncio.QueueFull:
+            self._dropped += 1
             logger.warning(
                 "audit_queue_full_dropped_event",
                 extra={"trade_id": trade_id, "event_type": event_type},
             )
+            self._write_to_dlq(log)
 
     async def enqueue_immediate(
         self,
@@ -197,6 +215,8 @@ class AuditService:
             "total_enqueued": self._enqueued,
             "total_flushed": self._flushed,
             "total_flush_errors": self._flush_errors,
+            "total_requeued": self._requeued,
+            "total_dropped": self._dropped,
         }
 
     # ------------------------------------------------------------------
@@ -254,11 +274,97 @@ class AuditService:
                 for item in items:
                     try:
                         self._queue.put_nowait(item)
+                        self._requeued += 1
                     except asyncio.QueueFull:
+                        self._dropped += 1
                         logger.error(
                             "audit_requeue_dropped",
                             extra={"trade_id": item.trade_id},
                         )
+                        self._write_to_dlq(item)
+
+
+    def _cleanup_old_dlq_files(self) -> None:
+        """
+        Remove DLQ files older than the retention period.
+        
+        This method is called during service startup to clean up old DLQ files
+        that exceed the retention period configured via AUDIT_DLQ_RETENTION_DAYS.
+        This prevents disk space accumulation from failed audit events.
+        """
+        import os
+        from datetime import datetime, timedelta, timezone
+        
+        try:
+            os.makedirs(self._dlq_dir, exist_ok=True)
+            cutoff = datetime.now(timezone.utc) - timedelta(days=self._dlq_retention_days)
+            
+            for filename in os.listdir(self._dlq_dir):
+                if filename.startswith("audit_dlq_") and filename.endswith(".jsonl"):
+                    filepath = os.path.join(self._dlq_dir, filename)
+                    try:
+                        file_mtime = datetime.fromtimestamp(os.path.getmtime(filepath), tz=timezone.utc)
+                        if file_mtime < cutoff:
+                            os.remove(filepath)
+                            logger.info(
+                                "dlq_file_cleaned",
+                                extra={"filename": filename, "file_age_days": (datetime.now(timezone.utc) - file_mtime).days}
+                            )
+                    except Exception:
+                        logger.exception("failed_to_cleanup_dlq_file", extra={"filename": filename})
+        except Exception:
+            logger.exception("failed_to_cleanup_dlq_directory")
+
+    def _write_to_dlq(self, item: AuditLog) -> None:
+        """
+        Fallback helper to write discarded audit logs to a local dead-letter JSONL file with rotation.
+        
+        This method is called when audit events cannot be enqueued (queue full) or
+        re-queued (queue full after flush failure). Events are written to a JSONL file
+        for later re-processing by the DLQ monitor service.
+        
+        File rotation is triggered when the current DLQ file exceeds the size limit
+        configured via AUDIT_DLQ_MAX_SIZE_MB. Rotated files are renamed with a
+        timestamp to prevent conflicts.
+        """
+        import json
+        import os
+        from datetime import datetime, timezone
+        
+        try:
+            os.makedirs(self._dlq_dir, exist_ok=True)
+            
+            # Generate filename with timestamp for rotation
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            dlq_path = os.path.join(self._dlq_dir, f"audit_dlq_{timestamp}.jsonl")
+            
+            # Check if current file exists and exceeds size limit
+            current_dlq = os.path.join(self._dlq_dir, "audit_dlq.jsonl")
+            if os.path.exists(current_dlq):
+                file_size_mb = os.path.getsize(current_dlq) / (1024 * 1024)
+                if file_size_mb >= self._dlq_max_size_mb:
+                    # Rotate current file to timestamped name
+                    rotated_path = os.path.join(self._dlq_dir, f"audit_dlq_{timestamp}.jsonl")
+                    os.rename(current_dlq, rotated_path)
+                    logger.info(
+                        "dlq_file_rotated",
+                        extra={"old_file": "audit_dlq.jsonl", "new_file": rotated_path, "size_mb": file_size_mb}
+                    )
+                    # Use new file for this write
+                    dlq_path = current_dlq
+                else:
+                    dlq_path = current_dlq
+            
+            payload = {
+                "trade_id": item.trade_id,
+                "event_type": item.event_type,
+                "event_data": item.event_data,
+                "log_timestamp": item.log_timestamp.isoformat() if item.log_timestamp else None
+            }
+            with open(dlq_path, "a") as f:
+                f.write(json.dumps(payload) + "\n")
+        except Exception:
+            logger.exception("failed_to_write_to_dlq", extra={"trade_id": item.trade_id})
 
 
 # ---------------------------------------------------------------------------

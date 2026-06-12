@@ -2,14 +2,36 @@
 # deploy.sh – apply optimised code + schema migration to the trading platform server
 # Usage: ./deploy.sh <server_ip> <ssh_key_path>
 # Example: ./deploy.sh 64.227.178.86 ./dutkrusht-dev-do
+# 
+# Environment variables (can be set in .env):
+#   DEPLOY_SERVER_IP - Server IP address (default: from argument or 64.227.178.86)
+#   DEPLOY_SSH_KEY_PATH - SSH key path (default: from argument or ./dutkrusht-dev-do)
+#   DEPLOY_USER - SSH user (default: root)
+#   DEPLOY_REMOTE_APP - Remote app directory (default: /opt/trading_platform)
 
 set -euo pipefail
 
-SERVER="${1:-64.227.178.86}"
-KEY="${2:-./dutkrusht-dev-do}"
-USER="root"
-REMOTE_APP="/opt/trading_platform"
+# Load .env file if it exists
+if [ -f .env ]; then
+    export $(grep -v '^#' .env | xargs)
+fi
+
+SERVER="${1:-${DEPLOY_SERVER_IP}}"
+KEY="${2:-${DEPLOY_SSH_KEY_PATH}}"
+USER="${DEPLOY_USER:-root}"
+REMOTE_APP="${DEPLOY_REMOTE_APP:-/opt/trading_platform}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Validate required variables
+if [ -z "$SERVER" ]; then
+    echo "ERROR: DEPLOY_SERVER_IP must be set in .env or passed as first argument"
+    exit 1
+fi
+
+if [ -z "$KEY" ]; then
+    echo "ERROR: DEPLOY_SSH_KEY_PATH must be set in .env or passed as second argument"
+    exit 1
+fi
 
 echo "==> Deploying to ${USER}@${SERVER}"
 

@@ -157,16 +157,60 @@ DO $$ BEGIN
         FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
 EXCEPTION WHEN duplicate_table THEN NULL; END $$;
 
--- market_data 2025 / 2026 (same pattern)
+-- market_data 2025
 DO $$ BEGIN
     CREATE TABLE IF NOT EXISTS market_data_2025_01 PARTITION OF market_data
         FOR VALUES FROM ('2025-01-01') TO ('2025-02-01');
+    CREATE TABLE IF NOT EXISTS market_data_2025_02 PARTITION OF market_data
+        FOR VALUES FROM ('2025-02-01') TO ('2025-03-01');
+    CREATE TABLE IF NOT EXISTS market_data_2025_03 PARTITION OF market_data
+        FOR VALUES FROM ('2025-03-01') TO ('2025-04-01');
+    CREATE TABLE IF NOT EXISTS market_data_2025_04 PARTITION OF market_data
+        FOR VALUES FROM ('2025-04-01') TO ('2025-05-01');
+    CREATE TABLE IF NOT EXISTS market_data_2025_05 PARTITION OF market_data
+        FOR VALUES FROM ('2025-05-01') TO ('2025-06-01');
+    CREATE TABLE IF NOT EXISTS market_data_2025_06 PARTITION OF market_data
+        FOR VALUES FROM ('2025-06-01') TO ('2025-07-01');
     CREATE TABLE IF NOT EXISTS market_data_2025_07 PARTITION OF market_data
         FOR VALUES FROM ('2025-07-01') TO ('2025-08-01');
+    CREATE TABLE IF NOT EXISTS market_data_2025_08 PARTITION OF market_data
+        FOR VALUES FROM ('2025-08-01') TO ('2025-09-01');
+    CREATE TABLE IF NOT EXISTS market_data_2025_09 PARTITION OF market_data
+        FOR VALUES FROM ('2025-09-01') TO ('2025-10-01');
+    CREATE TABLE IF NOT EXISTS market_data_2025_10 PARTITION OF market_data
+        FOR VALUES FROM ('2025-10-01') TO ('2025-11-01');
+    CREATE TABLE IF NOT EXISTS market_data_2025_11 PARTITION OF market_data
+        FOR VALUES FROM ('2025-11-01') TO ('2025-12-01');
+    CREATE TABLE IF NOT EXISTS market_data_2025_12 PARTITION OF market_data
+        FOR VALUES FROM ('2025-12-01') TO ('2026-01-01');
+EXCEPTION WHEN duplicate_table THEN NULL; END $$;
+
+-- market_data 2026
+DO $$ BEGIN
     CREATE TABLE IF NOT EXISTS market_data_2026_01 PARTITION OF market_data
         FOR VALUES FROM ('2026-01-01') TO ('2026-02-01');
+    CREATE TABLE IF NOT EXISTS market_data_2026_02 PARTITION OF market_data
+        FOR VALUES FROM ('2026-02-01') TO ('2026-03-01');
+    CREATE TABLE IF NOT EXISTS market_data_2026_03 PARTITION OF market_data
+        FOR VALUES FROM ('2026-03-01') TO ('2026-04-01');
+    CREATE TABLE IF NOT EXISTS market_data_2026_04 PARTITION OF market_data
+        FOR VALUES FROM ('2026-04-01') TO ('2026-05-01');
+    CREATE TABLE IF NOT EXISTS market_data_2026_05 PARTITION OF market_data
+        FOR VALUES FROM ('2026-05-01') TO ('2026-06-01');
     CREATE TABLE IF NOT EXISTS market_data_2026_06 PARTITION OF market_data
         FOR VALUES FROM ('2026-06-01') TO ('2026-07-01');
+    CREATE TABLE IF NOT EXISTS market_data_2026_07 PARTITION OF market_data
+        FOR VALUES FROM ('2026-07-01') TO ('2026-08-01');
+    CREATE TABLE IF NOT EXISTS market_data_2026_08 PARTITION OF market_data
+        FOR VALUES FROM ('2026-08-01') TO ('2026-09-01');
+    CREATE TABLE IF NOT EXISTS market_data_2026_09 PARTITION OF market_data
+        FOR VALUES FROM ('2026-09-01') TO ('2026-10-01');
+    CREATE TABLE IF NOT EXISTS market_data_2026_10 PARTITION OF market_data
+        FOR VALUES FROM ('2026-10-01') TO ('2026-11-01');
+    CREATE TABLE IF NOT EXISTS market_data_2026_11 PARTITION OF market_data
+        FOR VALUES FROM ('2026-11-01') TO ('2026-12-01');
+    CREATE TABLE IF NOT EXISTS market_data_2026_12 PARTITION OF market_data
+        FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
 EXCEPTION WHEN duplicate_table THEN NULL; END $$;
 
 
@@ -191,3 +235,16 @@ ANALYZE portfolios;
 ALTER DATABASE tradingdb SET statement_timeout = '30s';
 ALTER DATABASE tradingdb SET lock_timeout      = '10s';
 ALTER DATABASE tradingdb SET idle_in_transaction_session_timeout = '60s';
+
+
+-- ---------------------------------------------------------------------------
+-- 10. Audit log DB-level immutability rules (prevent UPDATE / DELETE)
+-- ---------------------------------------------------------------------------
+
+CREATE OR REPLACE RULE no_update_audit_logs AS
+    ON UPDATE TO audit_logs
+    DO INSTEAD NOTHING;
+
+CREATE OR REPLACE RULE no_delete_audit_logs AS
+    ON DELETE TO audit_logs
+    DO INSTEAD NOTHING;

@@ -77,8 +77,12 @@ db_dumps/
 dutkrusht-dev-do
 dutkrusht-dev-do.pub
 
+# Shell scripts
+*.sh
+
 # Docker
 .docker/
+docker-compose.override.yml
 
 # OS
 .DS_Store
@@ -92,3 +96,4 @@ Thumbs.db
 # Project specific
 /root/task/data/
 server_configuration.txt
+*.jsonl

@@ -35,7 +35,7 @@ target_metadata = Base.metadata
 
 def get_database_url():
     """Get database URL from environment variable."""
-    return os.getenv("DATABASE_URL", "postgresql+asyncpg://traderadmin:tradepass2024@postgres:5432/tradingdb")
+    return os.getenv("DATABASE_URL", "postgresql+asyncpg://user:password@postgres:5432/tradingdb")
 
 
 def run_migrations_offline() -> None:

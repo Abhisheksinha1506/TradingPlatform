@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import os
 import time
 from decimal import Decimal
 from typing import Annotated
@@ -56,6 +57,28 @@ def get_audit_service(request: Request) -> AuditService:
 AuditDep = Annotated[AuditService, Depends(get_audit_service)]
 DbDep = Annotated[AsyncSession, Depends(get_db)]
 
+# ---------------------------------------------------------------------------
+# Configurable API key authorization
+# ---------------------------------------------------------------------------
+# REQUIRE_API_KEY_FOR_TRADES allows optional API key enforcement for portfolio
+# and trade endpoints. When set to true, these endpoints require API key
+# authentication. When false (default), they remain publicly accessible for
+# backward compatibility.
+REQUIRE_API_KEY_FOR_TRADES = os.getenv("REQUIRE_API_KEY_FOR_TRADES", "false").lower() == "true"
+
+def optional_api_key():
+    """
+    Dependency that optionally requires API key based on configuration.
+    
+    Returns API key dependency if REQUIRE_API_KEY_FOR_TRADES is true,
+    otherwise returns None (no authentication required).
+    """
+    if REQUIRE_API_KEY_FOR_TRADES:
+        return Depends(get_api_key)
+    return None
+
+OptionalApiDep = Annotated[None, Depends(optional_api_key)] if not REQUIRE_API_KEY_FOR_TRADES else Annotated[None, Depends(get_api_key)]
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -81,6 +104,7 @@ def _utc_now() -> datetime.datetime:
     response_model=PortfolioSummary,
     summary="Portfolio summary",
     tags=["portfolio"],
+    dependencies=[Depends(get_api_key)] if REQUIRE_API_KEY_FOR_TRADES else [],
 )
 async def get_portfolio_summary(
     db: DbDep,
@@ -132,6 +156,7 @@ async def get_portfolio_summary(
     status_code=status.HTTP_201_CREATED,
     summary="Execute a trade",
     tags=["trading"],
+    dependencies=[Depends(get_api_key)] if REQUIRE_API_KEY_FOR_TRADES else [],
 )
 async def make_trade(
     trade: TradeSummary,
@@ -413,7 +438,7 @@ async def compliance_report(
 # End-of-day batch processing
 # ---------------------------------------------------------------------------
 
-_BATCH_CHUNK = 500  # trades processed per DB transaction
+EOD_BATCH_CHUNK: int = int(os.getenv("EOD_BATCH_CHUNK", "500"))  # trades processed per DB transaction
 
 
 @router.post(
@@ -468,8 +493,8 @@ async def end_of_day_processing(
     )
 
     # Process in chunks to keep transactions small
-    for chunk_start in range(0, len(trade_ids), _BATCH_CHUNK):
-        chunk = trade_ids[chunk_start : chunk_start + _BATCH_CHUNK]
+    for chunk_start in range(0, len(trade_ids), EOD_BATCH_CHUNK):
+        chunk = trade_ids[chunk_start : chunk_start + EOD_BATCH_CHUNK]
         async with AsyncSessionLocal() as session:
             try:
                 await session.execute(
@@ -517,18 +542,110 @@ async def end_of_day_processing(
 
 
 # ---------------------------------------------------------------------------
-# Data-retention prune (admin, API-key protected)
-# ---------------------------------------------------------------------------
+RETENTION_DAYS: int = int(os.getenv("RETENTION_DAYS", "2555"))  # ~7 years
 
-import os as _os
 
-RETENTION_DAYS: int = int(_os.getenv("RETENTION_DAYS", "2555"))  # ~7 years
+@router.delete(
+    "/admin/market-data/prune",
+    response_model=PruneResult,
+    summary="Prune old market data using partition DROP",
+    tags=["admin"],
+    dependencies=[Depends(get_api_key)],
+)
+async def prune_market_data(
+    db: DbDep,
+    retention_days: int | None = Query(
+        default=None, gt=0, description="Override global retention period"
+    ),
+) -> PruneResult:
+    """
+    Delete market data entries older than the retention period using partition DROP.
+
+    Uses partition DROP for O(1) performance on large datasets. This is the recommended
+    approach for time-series data like market_data which doesn't have immutability rules.
+    
+    Note: Unlike audit_logs, market_data can be safely dropped at the partition level
+    since it doesn't have immutability constraints. This provides significant performance
+    benefits for large-scale data retention management.
+    """
+    from app.models.models import MarketData
+    
+    start = time.perf_counter()
+    days = retention_days or RETENTION_DAYS
+    cutoff = _utc_now() - datetime.timedelta(days=days)
+
+    try:
+        # Fetch child partitions of market_data table
+        q = text("""
+            SELECT child.relname AS partition_name
+            FROM pg_inherits
+            JOIN pg_class parent ON pg_inherits.inhparent = parent.oid
+            JOIN pg_class child ON pg_inherits.inhrelid = child.oid
+            WHERE parent.relname = 'market_data'
+        """)
+        rows = (await db.execute(q)).all()
+        
+        partitions_to_drop = []
+        for row in rows:
+            part_name = row.partition_name
+            parts = part_name.split("_")
+            if len(parts) >= 3 and parts[-2].isdigit() and parts[-1].isdigit():
+                year = int(parts[-2])
+                month = int(parts[-1])
+                if month == 12:
+                    next_year = year + 1
+                    next_month = 1
+                else:
+                    next_year = year
+                    next_month = month + 1
+                
+                part_end_date = datetime.datetime(next_year, next_month, 1, tzinfo=datetime.timezone.utc)
+                if part_end_date < cutoff:
+                    partitions_to_drop.append(part_name)
+
+        deleted = 0
+        for part_name in partitions_to_drop:
+            # Get count before dropping to return realistic metric
+            count_q = text(f"SELECT COUNT(*) FROM {part_name}")
+            row_count = (await db.execute(count_q)).scalar() or 0
+            
+            await db.execute(text(f"DROP TABLE IF EXISTS {part_name} CASCADE"))
+            deleted += row_count
+            logger.info(
+                "market_data_partition_dropped",
+                extra={"partition": part_name, "row_count": row_count}
+            )
+
+        # Also delete any older records in default partition if they exist
+        res = await db.execute(
+            delete(MarketData).where(MarketData.trade_time < cutoff)
+        )
+        deleted += res.rowcount
+        await db.commit()
+    except OperationalError as exc:
+        await db.rollback()
+        logger.error("db_error_prune_market_data", exc_info=exc)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Database unavailable")
+    except Exception:
+        await db.rollback()
+        logger.exception("unexpected_error_prune_market_data")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Internal server error")
+
+    logger.info(
+        "market_data_pruned",
+        extra={"deleted": deleted, "retention_days": days, "latency_ms": _ms(start)},
+    )
+    return PruneResult(
+        deleted_count=deleted,
+        retention_days=days,
+        message=f"Pruned {deleted} market data records older than {days} days using partition DROP",
+    )
 
 
 @router.delete(
     "/admin/audit/prune",
     response_model=PruneResult,
-    summary="Prune old audit logs",
+    summary="Prune old audit logs using partition DROP",
     tags=["admin"],
     dependencies=[Depends(get_api_key)],
 )
@@ -538,17 +655,59 @@ async def prune_audit_logs(
         default=None, gt=0, description="Override global retention period"
     ),
 ) -> PruneResult:
-    """Delete audit log entries older than the retention period."""
+    """
+    Delete audit log entries older than the retention period using partition DROP.
+
+    NOTE: audit_logs has immutability rules (no_update_audit_logs, no_delete_audit_logs)
+    that prevent row-level DELETE. Partition DROP is used instead for O(1) performance.
+    """
     start = time.perf_counter()
     days = retention_days or RETENTION_DAYS
     cutoff = _utc_now() - datetime.timedelta(days=days)
 
     try:
-        result = await db.execute(
-            delete(AuditLog).where(AuditLog.log_timestamp < cutoff)
-        )
+        # Fetch child partitions of audit_logs table
+        q = text("""
+            SELECT child.relname AS partition_name
+            FROM pg_inherits
+            JOIN pg_class parent ON pg_inherits.inhparent = parent.oid
+            JOIN pg_class child ON pg_inherits.inhrelid = child.oid
+            WHERE parent.relname = 'audit_logs'
+        """)
+        rows = (await db.execute(q)).all()
+        
+        partitions_to_drop = []
+        for row in rows:
+            part_name = row.partition_name
+            parts = part_name.split("_")
+            if len(parts) >= 3 and parts[-2].isdigit() and parts[-1].isdigit():
+                year = int(parts[-2])
+                month = int(parts[-1])
+                if month == 12:
+                    next_year = year + 1
+                    next_month = 1
+                else:
+                    next_year = year
+                    next_month = month + 1
+                
+                part_end_date = datetime.datetime(next_year, next_month, 1, tzinfo=datetime.timezone.utc)
+                if part_end_date < cutoff:
+                    partitions_to_drop.append(part_name)
+
+        deleted = 0
+        for part_name in partitions_to_drop:
+            # Get count before dropping to return realistic metric
+            count_q = text(f"SELECT COUNT(*) FROM {part_name}")
+            row_count = (await db.execute(count_q)).scalar() or 0
+            
+            await db.execute(text(f"DROP TABLE IF EXISTS {part_name} CASCADE"))
+            deleted += row_count
+            logger.info(
+                "audit_logs_partition_dropped",
+                extra={"partition": part_name, "row_count": row_count}
+            )
+
         await db.commit()
-        deleted = result.rowcount
     except OperationalError as exc:
         await db.rollback()
         logger.error("db_error_prune_audit", exc_info=exc)
@@ -565,5 +724,5 @@ async def prune_audit_logs(
     return PruneResult(
         deleted_count=deleted,
         retention_days=days,
-        message=f"Pruned {deleted} audit log(s) older than {days} days",
+        message=f"Pruned {deleted} audit log records older than {days} days using partition DROP",
     )

@@ -38,7 +38,7 @@ docker exec trading-fastapi python -c "
 import asyncpg
 import asyncio
 async def test():
-    conn = await asyncpg.connect('postgresql://traderadmin:tradepass2024@postgres:5432/tradingdb')
+    conn = await asyncpg.connect('postgresql://user:password@postgres:5432/tradingdb')
     await conn.close()
     print('Connection successful')
 asyncio.run(test())
@@ -121,7 +121,7 @@ docker-compose up -d
 2. Update if incorrect:
 ```bash
 # Update .env file
-DATABASE_URL=postgresql+asyncpg://traderadmin:correctpassword@postgres:5432/tradingdb
+DATABASE_URL=postgresql+asyncpg://user:password@postgres:5432/tradingdb
 ```
 
 3. Restart application

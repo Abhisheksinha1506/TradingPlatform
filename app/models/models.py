@@ -215,6 +215,12 @@ class AuditLog(Base):
         Index("idx_audit_logs_time_trade_id", "log_timestamp", "trade_id"),
         # Index for per-event-type compliance queries
         Index("idx_audit_logs_event_type", "event_type"),
+        # GIN index on event_data JSONB containment queries
+        Index(
+            "idx_audit_logs_event_data_gin",
+            "event_data",
+            postgresql_using="gin",
+        ),
     )
 
     id: int = Column(BigInteger, primary_key=True, autoincrement=True)

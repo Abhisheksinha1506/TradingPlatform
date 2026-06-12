@@ -24,6 +24,7 @@ from app.middleware.security_headers import SecurityHeadersMiddleware
 from app.middleware.tracing import TracingMiddleware
 from app.routes import api, system
 from app.services.audit_service import audit_service
+from app.services.dlq_monitor import dlq_monitor
 
 configure_logging()
 
@@ -39,14 +40,37 @@ CORS_ALLOW_HEADERS = os.getenv("CORS_ALLOW_HEADERS", "*").split(",")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Startup → yield → shutdown."""
+    """
+    Application lifespan context manager.
+    
+    Startup sequence:
+    1. Initialize and start audit service for buffered audit log writes
+    2. Ensure future partitions exist for audit_logs and market_data tables
+    3. Start DLQ monitor to re-process failed audit events
+    
+    Shutdown sequence:
+    1. Stop DLQ monitor (graceful shutdown of background task)
+    2. Stop audit service (drains queue before shutdown)
+    3. Dispose database engine (clean connection pool shutdown)
+    """
     # ---- startup ----
     app.state.audit_service = audit_service
     await audit_service.start()
+    
+    # Ensure monthly partitions exist for current month + next 3 months
+    # This prevents insert failures when crossing month boundaries
+    from app.database import ensure_future_partitions
+    await ensure_future_partitions()
+    
+    # Start DLQ monitor to re-process failed audit events from dead-letter queue
+    # This runs as a background task and periodically checks for DLQ files
+    app.state.dlq_monitor = dlq_monitor
+    await dlq_monitor.start()
 
     yield
 
     # ---- shutdown ----
+    await dlq_monitor.stop()
     await audit_service.stop()
     from app.database import engine
     await engine.dispose()

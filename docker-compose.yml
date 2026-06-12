@@ -10,10 +10,10 @@ services:
       - ./init_database.sql:/docker-entrypoint-initdb.d/init_database.sql
     environment:
       - POSTGRES_DB=tradingdb
-      - POSTGRES_USER=traderadmin
-      - POSTGRES_PASSWORD=tradepass2024
+      - POSTGRES_USER=user
+      - POSTGRES_PASSWORD=password
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U traderadmin -d tradingdb"]
+      test: ["CMD-SHELL", "pg_isready -U user -d tradingdb"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -28,7 +28,7 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - DATABASE_URL=postgresql+asyncpg://traderadmin:tradepass2024@postgres:5432/tradingdb
+      - DATABASE_URL=postgresql+asyncpg://user:password@postgres:5432/tradingdb
       - METRICS_ENABLED=true
     restart: always
     healthcheck:

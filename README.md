@@ -212,7 +212,47 @@ Admin endpoints require API key authentication via `X-API-Key` header.
 | `RETENTION_DAYS` | `2555` | Audit log retention (~7 years) |
 | `RATE_LIMIT` | `100` | Requests per window per IP |
 | `RATE_LIMIT_WINDOW` | `60` | Rate limit window (seconds) |
+| `RATE_LIMIT_MAX_IPS` | `50000` | Max unique IPs in rate limiter LRU cache |
 | `API_KEY` | *(unset)* | Admin endpoint API key |
+| `REQUIRE_API_KEY_FOR_TRADES` | `false` | Require API key for portfolio/trade endpoints |
+| `EOD_BATCH_CHUNK` | `500` | Trades processed per EOD transaction |
+| `LOG_LEVEL` | `INFO` | Application logging level |
+| `AUDIT_DLQ_DIR` | `./logs` | Dead-letter queue directory |
+| `AUDIT_DLQ_MAX_SIZE_MB` | `100` | DLQ file rotation size limit (MB) |
+| `AUDIT_DLQ_RETENTION_DAYS` | `30` | DLQ file retention period (days) |
+| `DLQ_CHECK_INTERVAL` | `300` | DLQ monitor check interval (seconds) |
+| `DEPLOY_SERVER_IP` | *(unset)* | Deployment target server IP |
+| `DEPLOY_SSH_KEY_PATH` | *(unset)* | SSH key path for deployment |
+| `DEPLOY_USER` | `root` | SSH user for deployment |
+| `DEPLOY_REMOTE_APP` | `/opt/trading_platform` | Remote app directory |
+
+## V2 Optimization Features
+
+The platform includes the following v2 optimizations for enhanced performance, reliability, and observability:
+
+### Database & Performance
+- **Prometheus Pool Metrics**: Track connection pool events (connects, checkouts, checkins) for observability
+- **Automatic Partition Creation**: Creates monthly partitions for audit_logs and market_data tables on startup (current + next 3 months)
+- **Partition DROP Pruning**: Market data pruning uses partition DROP for O(1) performance instead of row-by-row DELETE
+- **Configurable EOD Batch Size**: End-of-day processing chunk size configurable via `EOD_BATCH_CHUNK` env var
+
+### Security & Access Control
+- **Configurable API Key Authorization**: Portfolio summary and trade creation endpoints can require API key via `REQUIRE_API_KEY_FOR_TRADES` env var (opt-in for backward compatibility)
+- **Enhanced Rate Limiting**: LRU cache with configurable size limit (default: 50,000 IPs) to prevent unbounded memory growth
+
+### Reliability & Data Integrity
+- **DLQ File Rotation**: Dead-letter queue files rotate when size limit exceeded (configurable via `AUDIT_DLQ_MAX_SIZE_MB`)
+- **DLQ Retention Policy**: Automatic cleanup of old DLQ files based on retention period (configurable via `AUDIT_DLQ_RETENTION_DAYS`)
+- **DLQ Monitoring Service**: Background service monitors DLQ directory and re-processes failed audit events automatically
+- **Audit Immutability Rules**: Database rules prevent UPDATE/DELETE on audit_logs to ensure audit trail integrity
+
+### Observability
+- **DLQ Metrics**: Track DLQ entries processed, reprocess success/failure in health checks
+- **Configurable Logging**: Log level configurable via `LOG_LEVEL` env var with proper uvicorn logger configuration
+
+### Deployment
+- **Environment-Based Deployment**: Deployment configuration (server IP, SSH key, user, remote path) configurable via environment variables
+- **No Hardcoded Values**: All sensitive configuration values moved to environment variables for security and flexibility
 
 ## Development
 
@@ -296,9 +336,6 @@ The project includes a GitHub Actions CI/CD pipeline (`.github/workflows/ci.yml`
 # Set up SSH key permissions
 chmod 600 dutkrusht-dev-do
 chmod +x deploy.sh
-
-# Deploy to server
-./deploy.sh 64.227.178.86 ./dutkrusht-dev-do
 ```
 
 The deploy script:
@@ -342,202 +379,6 @@ curl http://localhost:8000/system/health
 # View Prometheus metrics
 curl http://localhost:8000/metrics
 ```
-
-## Performance Optimizations
-
-This section details the v2 optimizations made to the trading platform, explaining **why** each change was needed and the expected impact.
-
----
-
-## 1. Database / Schema Changes (`migrations/v2_schema_migration.sql`)
-
-### 1.1 JSON → JSONB
-**Problem:** `audit_logs.event_data` and `market_data.extra_json` were `JSON`. PostgreSQL stores JSON as plain text and re-parses it on every access.
-
-**Fix:** Converted to `JSONB` (binary JSON).
-
-**Impact:**
-- ~2× faster reads/writes on audit log payloads.
-- Enables GIN indexing: `WHERE event_data @> '{"user_id": 42}'` can use `idx_audit_logs_event_data_gin` instead of a full table scan.
-- Supports `->>`, `@>`, `?` operators needed for compliance queries.
-
-### 1.2 TIMESTAMP → TIMESTAMPTZ
-**Problem:** All timestamp columns used `TIMESTAMP WITHOUT TIME ZONE`. When app servers or replicas are in different timezones, inserted values are silently misinterpreted, corrupting audit trails.
-
-**Fix:** Migrated all timestamp columns to `TIMESTAMPTZ` (UTC-aware). Existing values assumed UTC via `USING col AT TIME ZONE 'UTC'`.
-
-**Impact:**
-- No more timezone-related data corruption.
-- Python `datetime.now(tz=timezone.utc)` maps directly without conversion.
-
-### 1.3 FLOAT8 → NUMERIC(18, 8)
-**Problem:** `trades.amount`, `trades.price`, `market_data.price`, `market_data.volume` used `FLOAT8` (IEEE-754 double). Floating-point arithmetic accumulates rounding errors – illegal for financial reporting.
-
-**Fix:** Converted to `NUMERIC(18, 8)` (exact decimal, 10 digits integer + 8 decimal places).
-
-**Impact:**
-- Portfolio P&L calculations are now exact.
-- Compliance reports match ledger totals to the cent.
-- Pydantic schemas updated to use `Decimal` to maintain exactness end-to-end.
-
-### 1.4 CHECK Constraints
-Added database-level constraints:
-```sql
-CHECK (side IN ('buy','sell'))
-CHECK (status IN ('executed','pending','cancelled','rejected','settled'))
-CHECK (amount > 0)
-CHECK (price > 0)
-CHECK (event_type <> '')
-```
-These enforce domain rules even for direct SQL writes, protecting data integrity beyond what the ORM enforces.
-
-### 1.5 New Indexes
-| Index | Table | Purpose |
-|---|---|---|
-| `idx_trades_time_side` | trades | Compliance reports: `WHERE trade_time BETWEEN x AND y AND side = 'buy'` |
-| `idx_audit_logs_time_trade_id` | audit_logs | Audit coverage query (log_timestamp + trade_id) |
-| `idx_audit_logs_event_type` | audit_logs | Per-event-type compliance queries |
-| `idx_audit_logs_event_data_gin` | audit_logs | JSONB containment queries on event payload |
-
-### 1.6 Partition Coverage
-Original SQL only created partitions up to 2024-06. Added monthly partitions for **2025** and **2026**. Without these, all new data falls into the `_default` partition, defeating the purpose of partitioning and causing audit queries to time out.
-
-### 1.7 Database-Level Timeouts
-```sql
-ALTER DATABASE tradingdb SET statement_timeout = '30s';
-ALTER DATABASE tradingdb SET lock_timeout      = '10s';
-ALTER DATABASE tradingdb SET idle_in_transaction_session_timeout = '60s';
-```
-Prevents runaway queries from holding locks indefinitely, which was the root cause of "audit trail queries frequently time out."
-
----
-
-## 2. Database Engine (`app/database.py`)
-
-### 2.1 Pool Sizing
-| Parameter | Original | v2 | Reason |
-|---|---|---|---|
-| `pool_size` | 50 | 20 | PostgreSQL default `max_connections=100`; 50 steady connections from one service risks saturating it across replicas |
-| `max_overflow` | 100 | 30 | Total burst cap is now 50, well within Postgres limits |
-| `pool_timeout` | none | 10s | Fail fast rather than queuing indefinitely |
-| `pool_recycle` | 3600s | 1800s | Shorter than typical firewall idle timeout (30min) |
-
-### 2.2 Statement Timeout at Connection Level
-```python
-connect_args={"server_settings": {"statement_timeout": "30000", "jit": "off"}}
-```
-`jit=off` eliminates JIT compilation overhead for OLTP-style short queries (JIT only helps queries > ~10ms compilation threshold).
-
-### 2.3 `get_db()` Anti-Pattern Fix
-**Original:** `get_db()` returned a closure (`get_db_dependency()`), so FastAPI had to call it twice to get the generator. This is a subtle bug where type checkers and some FastAPI versions mishandle it.
-
-**Fix:** `get_db()` is now a direct `async def` generator decorated with `Depends(get_db)`, matching FastAPI's documented pattern.
-
-### 2.4 CircuitBreaker Monotonic Clock
-**Original:** Used `datetime.utcnow()` for elapsed time, which can jump backwards (NTP adjustments, clock drift).
-
-**Fix:** Uses `asyncio.get_event_loop().time()` (monotonic) for recovery timeout calculation.
-
----
-
-## 3. AuditService (`app/services/audit_service.py`)
-
-### 3.1 Decoupled from Routes
-**Original:** `_audit_buffer` was a module-level mutable list in `routes/api.py`, making it impossible to test, impossible to inject, and sharing state across tests.
-
-**Fix:** `AuditService` is a proper class with explicit lifecycle (`start()` / `stop()`), stored on `app.state`.
-
-### 3.2 asyncio.Queue Instead of List
-**Original:** Used a plain `list` + `asyncio.Lock`. Under load, the lock serialised all enqueue operations.
-
-**Fix:** `asyncio.Queue(maxsize=N)` is designed for producer/consumer patterns, supports `put_nowait()` for non-blocking enqueue, and provides back-pressure via `QueueFull`.
-
-### 3.3 Durability: Re-Queue on Flush Failure
-**Original:** On flush failure, `_audit_buffer.clear()` silently dropped all buffered events.
-
-**Fix:** On flush failure, events are re-enqueued. If the queue is full (sustained DB outage), a `logger.error` fires per dropped event so alerts can trigger.
-
-### 3.4 Graceful Shutdown Drain
-`audit_service.stop()` cancels the flush task then calls `_flush_batch(drain=True)` to write everything remaining before the process exits.
-
----
-
-## 4. API Routes (`app/routes/api.py`)
-
-### 4.1 Keyset Pagination
-**Original:** Used `OFFSET` for audit log pagination.
-
-**Problem:** `OFFSET N` forces PostgreSQL to read and discard N rows. At page 100 (offset 10,000), the query is 100× slower than page 1.
-
-**Fix:** Keyset pagination using `before_id`:
-```
-GET /audit/42?limit=100&before_id=5000
-→ WHERE trade_id=42 AND id < 5000 ORDER BY id DESC LIMIT 100
-```
-This is O(1) regardless of page depth and uses the existing B-tree index.
-
-### 4.2 Portfolio-Exists Check
-Added a lightweight `SELECT id` check before inserting a trade. Returns `404` instead of a cryptic `IntegrityError` if the portfolio doesn't exist.
-
-### 4.3 End-of-Day Batch Processing
-**Problem:** EOD processing ran for hours because it was a single giant UPDATE transaction, holding row locks on all processed trades.
-
-**Fix:** The new `/api/admin/eod-processing` endpoint:
-1. Fetches only trade IDs in one read transaction.
-2. Processes in chunks of 500 rows, each in its own committed transaction.
-3. Releases locks between chunks so OLTP reads are not blocked.
-4. Enqueues `TRADE_SETTLED` audit events non-blocking via `AuditService`.
-
-### 4.4 ISO-8601 Timestamps with UTC Offset
-All `trade_time` / `log_timestamp` fields are now returned as `"2025-06-11T14:30:00+00:00"` instead of `"2025-06-11 14:30:00"`, making the timezone explicit for downstream consumers.
-
-### 4.5 Compliance Report: Two Queries → Still Two (Explained)
-The compliance report uses two queries (trades aggregate + audit coverage). A single JOIN was evaluated but rejected: the JOIN between `trades` and `audit_logs` produces a very large intermediate result set when audit coverage is high. Two targeted queries with their respective indexes are faster in practice.
-
----
-
-## 5. Middleware Fixes
-
-### 5.1 RateLimitMiddleware – Global Lock Removed
-**Original:** A single `asyncio.Lock()` serialised every request through the rate limiter, destroying concurrency. Under 100 rps, requests would queue behind the lock.
-
-**Fix:** Per-IP `asyncio.Lock` dictionary. Concurrent requests from different clients no longer block each other.
-
-### 5.2 TracingMiddleware – Canonical ContextVar
-**Original:** `tracing.py` and `logging_config.py` each defined their own `trace_id_var: ContextVar`. They were different objects, so the log formatter always read `"-"`.
-
-**Fix:** Both modules now import from `app.core.logging_config.trace_id_var` (single source of truth). Trace IDs now appear correctly in all log lines.
-
----
-
-## 6. Application Startup (`app/main.py`)
-
-**Original:** Used deprecated `@app.on_event("startup"/"shutdown")` hooks.
-
-**Fix:** Uses `@asynccontextmanager lifespan(app)` – the current FastAPI/Starlette recommended pattern. AuditService is stored on `app.state` so it can be injected via `request.app.state.audit_service`.
-
----
-
-## 7. Models (`app/models/models.py`)
-
-- `lazy="raise"` on all relationships – prevents accidental N+1 queries in async context (SQLAlchemy will raise `MissingGreenlet` / `lazy loading not allowed` on implicit access).
-- `passive_deletes=True` on cascade relationships – tells SQLAlchemy to rely on DB-level `ON DELETE CASCADE` and skip the Python-side SELECT before delete.
-- `expire_on_commit=False` on session factory – prevents implicit re-SELECT after `commit()` in async sessions.
-
----
-
-## Performance Summary
-
-| Concern | Root Cause | Fix | Expected Improvement |
-|---|---|---|---|
-| Audit trail query timeouts | Missing 2025/2026 partitions; no statement_timeout | Add partitions; set DB timeouts | Queries hit correct partitions; runaway queries killed at 30s |
-| Portfolio summary lag | None critical; covering index existed | Ensured FLOAT→NUMERIC doesn't break index | Maintained sub-10ms |
-| EOD runs for hours | Single giant UPDATE transaction | Chunked updates (500/txn) | Hours → minutes; no OLTP blocking |
-| Rate limiter bottleneck | Global asyncio.Lock | Per-IP locks | ~100× throughput improvement under concurrent load |
-| Audit log loss on crash | Buffer clear on failure | Re-queue on failure; drain on shutdown | Zero audit event loss |
-| Wrong trace IDs in logs | Two separate ContextVar instances | Single canonical ContextVar | Trace IDs now propagate correctly |
-
----
 
 ## Local Development
 

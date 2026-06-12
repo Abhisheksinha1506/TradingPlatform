@@ -43,7 +43,7 @@ async def health_check(request: Request):
         health_status["checks"]["circuit_breaker"] = {
             "status": "healthy" if not is_open else "degraded",
             "state": circuit_breaker.state,
-            "failure_count": circuit_breaker._failure_count
+            "failure_count": circuit_breaker.failure_count
         }
         if is_open:
             overall_healthy = False
@@ -71,6 +71,26 @@ async def health_check(request: Request):
     except Exception as exc:
         overall_healthy = False
         health_status["checks"]["audit_service"] = {
+            "status": "unhealthy",
+            "message": str(exc)
+        }
+    
+    # DLQ monitor health
+    # The DLQ monitor is a background service that re-processes failed audit events
+    # from the dead-letter queue. Health check includes metrics on entries processed,
+    # reprocessing success/failure rates, and overall service status.
+    try:
+        dlq_monitor = request.app.state.dlq_monitor
+        dlq_metrics = dlq_monitor.metrics
+        health_status["checks"]["dlq_monitor"] = {
+            "status": "healthy",
+            "entries_processed": dlq_metrics["entries_processed"],
+            "reprocess_success": dlq_metrics["reprocess_success"],
+            "reprocess_failure": dlq_metrics["reprocess_failure"]
+        }
+    except Exception as exc:
+        overall_healthy = False
+        health_status["checks"]["dlq_monitor"] = {
             "status": "unhealthy",
             "message": str(exc)
         }
@@ -121,7 +141,7 @@ async def health_check(request: Request):
     return JSONResponse(status_code=status_code, content=health_status)
 
 @router.get("/metrics")
-async def metrics():
+async def metrics(request: Request):
     """
     Legacy metrics endpoint for backward compatibility.
     Prometheus metrics are now available at /metrics endpoint.
@@ -136,11 +156,23 @@ async def metrics():
         },
         "circuit_breaker": {
             "state": circuit_breaker.state,
-            "failure_count": circuit_breaker._failure_count,
+            "failure_count": circuit_breaker.failure_count,
         },
         "system": {
             "cpu_percent": psutil.cpu_percent(interval=0.1),
             "memory_percent": psutil.virtual_memory().percent,
         }
     }
+    
+    # Add DLQ monitor metrics if available
+    # The DLQ monitor provides metrics on dead-letter queue processing:
+    # - entries_processed: total DLQ entries examined
+    # - reprocess_success: successfully re-processed entries
+    # - reprocess_failure: entries that failed re-processing
+    try:
+        dlq_monitor = request.app.state.dlq_monitor
+        stats["dlq_monitor"] = dlq_monitor.metrics
+    except Exception:
+        pass
+    
     return stats
