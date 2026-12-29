@@ -2,8 +2,29 @@
 
 A high-performance async trading and compliance platform built with FastAPI, PostgreSQL, and SQLAlchemy Async.
 
-
 ![TradingPlatform Architecture](docs/architecture.svg)
+
+<details>
+<summary>Technical Architecture &amp; Audit Flowchart (Mermaid)</summary>
+
+```mermaid
+flowchart TB
+    subgraph Entry["1. Entry & Interface (Python/Shell)"]
+        UI["requirements.txt, Dockerfile"]
+    end
+    subgraph Core["2. Audited Code Modules"]
+        Logic["get_audit_service, optional_api_key, _ms, _utc_now"]
+    end
+    subgraph Data["3. State, Assets & Integrations"]
+        Store["FastAPI, PostgreSQL"]
+        Audit["[AUDIT] All core CI/test/packaging checks present"]
+    end
+    UI -->|"Invokes / Events"| Logic
+    Logic -->|"Reads / Writes"| Store
+    Logic -.->|"Audit Finding"| Audit
+```
+
+</details>
 
 ## Table of Contents
 
