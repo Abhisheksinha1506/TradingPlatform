@@ -249,6 +249,21 @@ Admin endpoints require API key authentication via `X-API-Key` header.
 | `DEPLOY_SSH_KEY_PATH` | *(unset)* | SSH key path for deployment |
 | `DEPLOY_USER` | `root` | SSH user for deployment |
 | `DEPLOY_REMOTE_APP` | `/opt/trading_platform` | Remote app directory |
+| `DB_ECHO` | `false` | Echo SQLAlchemy SQL statements to logs |
+| `METRICS_ENABLED` | `true` | Enable `/metrics` Prometheus endpoint |
+| `SECURITY_CSP` | *(see `.env.example`)* | Content-Security-Policy header |
+| `SECURITY_HSTS_ENABLED` | `true` | Enable HTTP Strict-Transport-Security |
+| `SECURITY_HSTS_MAX_AGE` | `31536000` | HSTS max-age (seconds) |
+| `SECURITY_HSTS_INCLUDE_SUBDOMAINS` | `true` | Include subdomains in HSTS header |
+| `SECURITY_HSTS_PRELOAD` | `false` | Enable HSTS preload directive |
+| `SECURITY_FRAME_OPTIONS` | `DENY` | X-Frame-Options header value |
+| `SECURITY_XSS_PROTECTION` | `1; mode=block` | X-XSS-Protection header value |
+| `SECURITY_REFERRER_POLICY` | `strict-origin-when-cross-origin` | Referrer-Policy header value |
+| `SECURITY_PERMISSIONS_POLICY` | *(see `.env.example`)* | Permissions-Policy header value |
+| `CORS_ORIGINS` | `*` | Allowed CORS origins (comma-separated) |
+| `CORS_ALLOW_CREDENTIALS` | `true` | Allow credentials in CORS responses |
+| `CORS_ALLOW_METHODS` | `GET,POST,PUT,DELETE,OPTIONS` | Allowed CORS HTTP methods |
+| `CORS_ALLOW_HEADERS` | `*` | Allowed CORS request headers |
 
 ## V2 Optimization Features
 
