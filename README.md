@@ -2,6 +2,9 @@
 
 A high-performance async trading and compliance platform built with FastAPI, PostgreSQL, and SQLAlchemy Async.
 
+
+![TradingPlatform Architecture](docs/architecture.svg)
+
 ## Table of Contents
 
 - [Overview](#overview)
